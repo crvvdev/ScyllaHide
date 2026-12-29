@@ -722,6 +722,10 @@ static PVOID FindNtdllStubBySyscallNumber(ULONG SyscallNumber)
     static PVOID StubCache[SYSCALL_STUB_CACHE_SIZE] = { 0 };
     static PVOID Ntdll = nullptr;
 
+    // Under WOW64 the stubs hold the x64 system call number of the host in the low word. The high word is an index
+    // that wow64cpu uses to pick a thunk (e.g. NtClose is 0x3000F), so only the low word identifies the system call.
+    SyscallNumber &= 0xFFFF;
+
     if (SyscallNumber < SYSCALL_STUB_CACHE_SIZE && StubCache[SyscallNumber] != nullptr)
         return StubCache[SyscallNumber];
 
@@ -757,7 +761,7 @@ static PVOID FindNtdllStubBySyscallNumber(ULONG SyscallNumber)
             continue;
 
         PUCHAR Stub = Base + Functions[Ordinals[i]];
-        if (Stub[0] != 0xB8 || *(PULONG)(Stub + 1) != SyscallNumber) // mov eax, callNr
+        if (Stub[0] != 0xB8 || (*(PULONG)(Stub + 1) & 0xFFFF) != SyscallNumber) // mov eax, callNr
             continue;
 
         if (SyscallNumber < SYSCALL_STUB_CACHE_SIZE)
@@ -806,9 +810,9 @@ LONG CALLBACK VMPSysenterHandler(EXCEPTION_POINTERS* info)
                     if (*reinterpret_cast<USHORT*>(ExceptionAddr) == 0x340F) // sysenter
                     {
                         // The protector was told this is not a WOW64 process, so it issues system calls the native x86 way.
-                        // The system call number in eax is resolved against the stubs of the loaded 32 bit ntdll, so no
-                        // per-version table is needed. This only matches protectors that take their numbers from ntdll:
-                        // one that uses its own table of native x86 numbers for the running build will not be matched.
+                        // The system call number in eax is resolved against the stubs of the loaded 32 bit ntdll, which
+                        // hold the x64 system call numbers of the host, so no per-version table is needed. A protector
+                        // that uses native x86 numbers instead will not be matched.
                         PVOID Stub = FindNtdllStubBySyscallNumber(info->ContextRecord->Eax);
                         if (Stub == nullptr)
                             return EXCEPTION_CONTINUE_SEARCH;
