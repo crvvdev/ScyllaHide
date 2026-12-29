@@ -465,9 +465,9 @@ HWND CreateTooltips(HWND hDlg)
             L"NtQueryInformationProcess hook. ProcessWow64Information reports the process\r\n"
             L"as native 32-bit, so VMProtect uses sysenter instead of Heaven's Gate, and\r\n"
             L"ScyllaHide emulates those system calls through its hooks.\r\n"
-            L"IsWow64Process will return FALSE in the target. Only Windows 10 2004-22H2\r\n"
-            L"(fixed system call numbers) and Windows 11 (numbers read from ntdll) are\r\n"
-            L"supported. Enable with care and only if you need it!"
+            L"IsWow64Process will return FALSE in the target. The system call numbers are\r\n"
+            L"read from ntdll at runtime, so this only works if the protector takes its\r\n"
+            L"numbers from ntdll as well. Enable with care and only if you need it!"
         },
         {
             IDC_RUNPE,
