@@ -24,7 +24,10 @@ jobs:
         $arguments = @(
           '--quiet', '--wait', '--norestart', '--nocache',
           '--add', 'Microsoft.VisualStudio.Workload.VCTools', '--includeRecommended',
-          '--add', 'Microsoft.VisualStudio.Component.VC.14.27.x86.x64'
+          '--add', 'Microsoft.VisualStudio.Component.VC.14.27.x86.x64',
+          # The resource scripts include afxres.h, which is part of MFC (and MFC needs ATL)
+          '--add', 'Microsoft.VisualStudio.Component.VC.14.27.ATL',
+          '--add', 'Microsoft.VisualStudio.Component.VC.14.27.MFC'
         )
         $process = Start-Process -FilePath .\vs_buildtools.exe -ArgumentList $arguments -Wait -PassThru
         Remove-Item vs_buildtools.exe
