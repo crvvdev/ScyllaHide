@@ -269,7 +269,7 @@ Normal DLL injection or stealth dll injection. You better try the normal injecti
 This option prevents the creation of new threads. This can be useful if a protector uses a lot of protection threads. This option can be useful for EXECryptor. Enable with care and only if you need it! You must know what you are doing here!
 
 \subsubsection{Heaven's Gate bypass (x86)}
-This option only affects 32-bit targets running under WOW64 and requires the \textit{NtQueryInformationProcess} hook. \textit{ProcessWow64Information} reports the process as native 32-bit, so VMProtect uses \textit{sysenter} instead of Heaven's Gate, and ScyllaHide emulates those system calls through its hooks. \textit{IsWow64Process} will return FALSE in the target. The system call numbers are read from \textit{ntdll} at runtime, so this only works if the protector takes its numbers from \textit{ntdll} as well. Enable with care and only if you need it!
+This option only affects 32-bit targets running under WOW64 and requires the \textit{NtQueryInformationProcess} hook. \textit{ProcessWow64Information} reports the process as native 32-bit, so VMProtect uses \textit{sysenter} instead of Heaven's Gate, and ScyllaHide emulates those system calls through its hooks. \textit{IsWow64Process} will return FALSE in the target. The system call numbers are read at runtime from the 64-bit \textit{ntdll.dll} of the target. Enable with care and only if you need it!
 
 \subsubsection{RunPE Unpacker}
 This option hooks \textit{NtResumeThread}. If the malware creates a new process, ScyllaHide terminates and dumps any newly created process. If you are unpacking malware, enable and try it. Should only be used inside a Virtual Machine.

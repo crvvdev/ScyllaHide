@@ -712,64 +712,182 @@ bool WriteMemoryToFile(const WCHAR * filename, LPCVOID buffer, DWORD bufferSize,
 #ifndef _WIN64 // Windows 7-8.1 do not support x86/WOW64 instrumentation callbacks
 
 #define SYSENTER_MAX_ARGUMENTS      20
-#define SYSCALL_STUB_CACHE_SIZE     0x400
+#define SYSCALL_TABLE_SIZE          0x1000 // The index of a system call takes the low 12 bits of its number
 
-// Finds the ntdll system call stub ('mov eax, <number>; ...') that uses the given system call number.
-// On x86 ScyllaHide hooks system calls at the common transition point and not in the stubs themselves,
-// so the stubs of the loaded ntdll still hold the system call numbers of the running Windows version.
-static PVOID FindNtdllStubBySyscallNumber(ULONG SyscallNumber)
+typedef NTSTATUS(NTAPI *t_NtWow64QueryInformationProcess64)(HANDLE ProcessHandle, PROCESSINFOCLASS ProcessInformationClass, PVOID ProcessInformation, ULONG ProcessInformationLength, PULONG ReturnLength);
+typedef NTSTATUS(NTAPI *t_NtWow64ReadVirtualMemory64)(HANDLE ProcessHandle, PVOID64 BaseAddress, PVOID Buffer, ULONGLONG BufferSize, PULONGLONG NumberOfBytesRead);
+
+// For each x64 system call number, the stub of the same system call in the 32 bit ntdll
+static PVOID SyscallStubTable[SYSCALL_TABLE_SIZE] = { 0 };
+static bool SyscallStubTableBuilt = false;
+
+static bool ReadMemory64(t_NtWow64ReadVirtualMemory64 Read64, ULONG64 Address, PVOID Buffer, ULONG Size)
 {
-    static PVOID StubCache[SYSCALL_STUB_CACHE_SIZE] = { 0 };
-    static PVOID Ntdll = nullptr;
+    ULONGLONG BytesRead = 0;
+    return NT_SUCCESS(Read64(NtCurrentProcess, (PVOID64)Address, Buffer, Size, &BytesRead)) && BytesRead == Size;
+}
 
-    // Under WOW64 the stubs hold the x64 system call number of the host in the low word. The high word is an index
-    // that wow64cpu uses to pick a thunk (e.g. NtClose is 0x3000F), so only the low word identifies the system call.
-    SyscallNumber &= 0xFFFF;
-
-    if (SyscallNumber < SYSCALL_STUB_CACHE_SIZE && StubCache[SyscallNumber] != nullptr)
-        return StubCache[SyscallNumber];
-
-    if (Ntdll == nullptr)
+// Finds the 64 bit ntdll.dll of this WOW64 process in the module list of the 64 bit PEB
+static ULONG64 GetNtdll64Base(t_NtWow64QueryInformationProcess64 Query64, t_NtWow64ReadVirtualMemory64 Read64)
+{
+    struct
     {
-        UNICODE_STRING usNtdll;
-        RtlInitUnicodeString(&usNtdll, L"ntdll.dll");
-        if (!NT_SUCCESS(LdrGetDllHandle(NULL, NULL, &usNtdll, &Ntdll)))
+        ULONG64 ExitStatus;
+        ULONG64 PebBaseAddress;
+        ULONG64 AffinityMask;
+        ULONG64 BasePriority;
+        ULONG64 UniqueProcessId;
+        ULONG64 InheritedFromUniqueProcessId;
+    } Pbi64 = { 0 };
+
+    if (!NT_SUCCESS(Query64(NtCurrentProcess, ProcessBasicInformation, &Pbi64, sizeof(Pbi64), nullptr)) || Pbi64.PebBaseAddress == 0)
+        return 0;
+
+    ULONG64 Ldr = 0;
+    if (!ReadMemory64(Read64, Pbi64.PebBaseAddress + 0x18, &Ldr, sizeof(Ldr)) || Ldr == 0) // PEB64::Ldr
+        return 0;
+
+    const ULONG64 ListHead = Ldr + 0x10; // PEB_LDR_DATA64::InLoadOrderModuleList
+    ULONG64 Entry = 0;
+    if (!ReadMemory64(Read64, ListHead, &Entry, sizeof(Entry)))
+        return 0;
+
+    const WCHAR NtdllName[] = L"ntdll.dll";
+    for (ULONG i = 0; i < 64 && Entry != 0 && Entry != ListHead; i++)
+    {
+        // LDR_DATA_TABLE_ENTRY64: InLoadOrderLinks at 0x00, DllBase at 0x30, BaseDllName at 0x58
+        ULONG64 DllBase = 0;
+        USHORT NameLength = 0;
+        ULONG64 NameBuffer = 0;
+        WCHAR Name[RTL_NUMBER_OF(NtdllName)] = { 0 };
+
+        if (ReadMemory64(Read64, Entry + 0x30, &DllBase, sizeof(DllBase)) &&
+            ReadMemory64(Read64, Entry + 0x58, &NameLength, sizeof(NameLength)) &&
+            ReadMemory64(Read64, Entry + 0x60, &NameBuffer, sizeof(NameBuffer)) &&
+            NameLength == sizeof(NtdllName) - sizeof(WCHAR) &&
+            ReadMemory64(Read64, NameBuffer, Name, NameLength))
         {
-            Ntdll = nullptr;
-            return nullptr;
+            bool Match = true;
+            for (ULONG c = 0; c < RTL_NUMBER_OF(NtdllName) - 1; c++)
+            {
+                if ((Name[c] | 0x20) != NtdllName[c]) // The name has only letters and a dot, which already has this bit set
+                {
+                    Match = false;
+                    break;
+                }
+            }
+            if (Match)
+                return DllBase;
+        }
+
+        if (!ReadMemory64(Read64, Entry, &Entry, sizeof(Entry)))
+            break;
+    }
+
+    return 0;
+}
+
+// Reads the system call number of every NtXxx export of the 64 bit ntdll.dll and stores the address of the
+// 32 bit ntdll stub with the same name under that number. ScyllaHide hooks x86 system calls at the common
+// transition point and not in the stubs, so calling such a stub still passes through the hooks.
+static void BuildSyscallStubTable()
+{
+    UNICODE_STRING usNtdll;
+    RtlInitUnicodeString(&usNtdll, L"ntdll.dll");
+    PVOID Ntdll32;
+    if (!NT_SUCCESS(LdrGetDllHandle(NULL, NULL, &usNtdll, &Ntdll32)))
+        return;
+
+    ANSI_STRING ProcedureName;
+    PVOID Query64 = nullptr, Read64Address = nullptr;
+    RtlInitAnsiString(&ProcedureName, (PSTR)"NtWow64QueryInformationProcess64");
+    if (!NT_SUCCESS(LdrGetProcedureAddress(Ntdll32, &ProcedureName, 0, &Query64)))
+        return;
+    RtlInitAnsiString(&ProcedureName, (PSTR)"NtWow64ReadVirtualMemory64");
+    if (!NT_SUCCESS(LdrGetProcedureAddress(Ntdll32, &ProcedureName, 0, &Read64Address)))
+        return;
+    const t_NtWow64ReadVirtualMemory64 Read64 = (t_NtWow64ReadVirtualMemory64)Read64Address;
+
+    const ULONG64 Ntdll64 = GetNtdll64Base((t_NtWow64QueryInformationProcess64)Query64, Read64);
+    if (Ntdll64 == 0)
+        return;
+
+    IMAGE_DOS_HEADER DosHeader;
+    IMAGE_NT_HEADERS64 NtHeaders;
+    if (!ReadMemory64(Read64, Ntdll64, &DosHeader, sizeof(DosHeader)) || DosHeader.e_magic != IMAGE_DOS_SIGNATURE ||
+        !ReadMemory64(Read64, Ntdll64 + DosHeader.e_lfanew, &NtHeaders, sizeof(NtHeaders)) ||
+        NtHeaders.Signature != IMAGE_NT_SIGNATURE || NtHeaders.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        return;
+
+    // The export directory, its three tables and all name strings lie inside the export data directory
+    const ULONG ExportRva = NtHeaders.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    const ULONG ExportSize = NtHeaders.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
+    if (ExportRva == 0 || ExportSize < sizeof(IMAGE_EXPORT_DIRECTORY))
+        return;
+
+    PVOID ExportData = nullptr;
+    SIZE_T RegionSize = ExportSize;
+    if (!NT_SUCCESS(NtAllocateVirtualMemory(NtCurrentProcess, &ExportData, 0, &RegionSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)))
+        return;
+
+    if (ReadMemory64(Read64, Ntdll64 + ExportRva, ExportData, ExportSize))
+    {
+        const PUCHAR Data = (PUCHAR)ExportData;
+        const PIMAGE_EXPORT_DIRECTORY Exports = (PIMAGE_EXPORT_DIRECTORY)Data;
+        const ULONG NamesOffset = Exports->AddressOfNames - ExportRva;
+        const ULONG OrdinalsOffset = Exports->AddressOfNameOrdinals - ExportRva;
+        const ULONG FunctionsOffset = Exports->AddressOfFunctions - ExportRva;
+
+        if (Exports->AddressOfNames >= ExportRva && Exports->AddressOfNameOrdinals >= ExportRva && Exports->AddressOfFunctions >= ExportRva &&
+            Exports->NumberOfNames <= 0x10000 && Exports->NumberOfFunctions <= 0x10000 &&
+            NamesOffset + Exports->NumberOfNames * sizeof(ULONG) <= ExportSize &&
+            OrdinalsOffset + Exports->NumberOfNames * sizeof(USHORT) <= ExportSize &&
+            FunctionsOffset + Exports->NumberOfFunctions * sizeof(ULONG) <= ExportSize)
+        {
+            const PULONG Names = (PULONG)(Data + NamesOffset);
+            const PUSHORT Ordinals = (PUSHORT)(Data + OrdinalsOffset);
+            const PULONG Functions = (PULONG)(Data + FunctionsOffset);
+            Data[ExportSize - 1] = '\0'; // Guarantees that every name below is terminated
+
+            for (ULONG i = 0; i < Exports->NumberOfNames; i++)
+            {
+                if (Names[i] < ExportRva || Names[i] - ExportRva >= ExportSize - 3 || Ordinals[i] >= Exports->NumberOfFunctions)
+                    continue;
+
+                // Only NtXxx: this skips the ZwXxx aliases and other exports such as NtdllDefWindowProc_A
+                const PSTR Name = (PSTR)(Data + (Names[i] - ExportRva));
+                if (Name[0] != 'N' || Name[1] != 't' || Name[2] < 'A' || Name[2] > 'Z')
+                    continue;
+
+                // mov r10, rcx; mov eax, callNr
+                UCHAR Stub64[8];
+                if (!ReadMemory64(Read64, Ntdll64 + Functions[Ordinals[i]], Stub64, sizeof(Stub64)) || *(PULONG)Stub64 != 0xB8D18B4C)
+                    continue;
+
+                const ULONG SyscallNumber = *(PULONG)(Stub64 + 4);
+                PVOID Stub32 = nullptr;
+                RtlInitAnsiString(&ProcedureName, Name);
+                if (SyscallNumber < SYSCALL_TABLE_SIZE && NT_SUCCESS(LdrGetProcedureAddress(Ntdll32, &ProcedureName, 0, &Stub32)))
+                    SyscallStubTable[SyscallNumber] = Stub32;
+            }
         }
     }
 
-    PUCHAR Base = (PUCHAR)Ntdll;
-    PIMAGE_NT_HEADERS NtHeaders = (PIMAGE_NT_HEADERS)(Base + ((PIMAGE_DOS_HEADER)Base)->e_lfanew);
-    ULONG ExportRva = NtHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
-    if (ExportRva == 0)
-        return nullptr;
+    RegionSize = 0;
+    NtFreeVirtualMemory(NtCurrentProcess, &ExportData, &RegionSize, MEM_RELEASE);
+}
 
-    PIMAGE_EXPORT_DIRECTORY Exports = (PIMAGE_EXPORT_DIRECTORY)(Base + ExportRva);
-    PULONG Names = (PULONG)(Base + Exports->AddressOfNames);
-    PUSHORT Ordinals = (PUSHORT)(Base + Exports->AddressOfNameOrdinals);
-    PULONG Functions = (PULONG)(Base + Exports->AddressOfFunctions);
-
-    for (ULONG i = 0; i < Exports->NumberOfNames; i++)
+// Returns the 32 bit ntdll stub of the system call that has the given x64 system call number
+static PVOID FindNtdllStubBySyscallNumber(ULONG SyscallNumber)
+{
+    if (!SyscallStubTableBuilt)
     {
-        // Only NtXxx: this skips the ZwXxx aliases and other exports such as NtdllDefWindowProc_A
-        const char* Name = (const char*)(Base + Names[i]);
-        if (Name[0] != 'N' || Name[1] != 't' || Name[2] < 'A' || Name[2] > 'Z')
-            continue;
-        if (Ordinals[i] >= Exports->NumberOfFunctions)
-            continue;
-
-        PUCHAR Stub = Base + Functions[Ordinals[i]];
-        if (Stub[0] != 0xB8 || (*(PULONG)(Stub + 1) & 0xFFFF) != SyscallNumber) // mov eax, callNr
-            continue;
-
-        if (SyscallNumber < SYSCALL_STUB_CACHE_SIZE)
-            StubCache[SyscallNumber] = Stub;
-        return Stub;
+        // Set the flag last: a second thread arriving meanwhile then builds the same table again, which is harmless
+        BuildSyscallStubTable();
+        SyscallStubTableBuilt = true;
     }
 
-    return nullptr;
+    return SyscallNumber < SYSCALL_TABLE_SIZE ? SyscallStubTable[SyscallNumber] : nullptr;
 }
 
 // Calls a system call stub without knowing its signature. The stubs are stdcall and pop their own arguments,
@@ -810,9 +928,8 @@ LONG CALLBACK VMPSysenterHandler(EXCEPTION_POINTERS* info)
                     if (*reinterpret_cast<USHORT*>(ExceptionAddr) == 0x340F) // sysenter
                     {
                         // The protector was told this is not a WOW64 process, so it issues system calls the native x86 way.
-                        // The system call number in eax is resolved against the stubs of the loaded 32 bit ntdll, which
-                        // hold the x64 system call numbers of the host, so no per-version table is needed. A protector
-                        // that uses native x86 numbers instead will not be matched.
+                        // The system call number in eax is taken to be the x64 number of the host, as with Heaven's Gate.
+                        // The numbers are read from the 64 bit ntdll.dll of this process, so no per-version table is needed.
                         PVOID Stub = FindNtdllStubBySyscallNumber(info->ContextRecord->Eax);
                         if (Stub == nullptr)
                             return EXCEPTION_CONTINUE_SEARCH;
