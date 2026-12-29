@@ -125,6 +125,7 @@ static void UpdateOptions(HWND hWnd, const scl::Settings *settings)
     CheckDlgButton(hWnd, IDC_NTCREATETHREADEX, opts->hookNtCreateThreadEx);
     CheckDlgButton(hWnd, IDC_REMOVEDEBUGPRIV, opts->removeDebugPrivileges);
     CheckDlgButton(hWnd, IDC_PREVENTTHREADCREATION, opts->preventThreadCreation);
+    CheckDlgButton(hWnd, IDC_WOW64HEAVENSGATE, opts->wow64HeavensGateBypass);
     CheckDlgButton(hWnd, IDC_RUNPE, opts->malwareRunpeUnpacker);
     CheckDlgButton(hWnd, IDC_DLLSTEALTH, opts->dllStealth);
     CheckDlgButton(hWnd, IDC_DLLNORMAL, opts->dllNormal);
@@ -214,6 +215,7 @@ void SaveOptions(HWND hWnd, scl::Settings *settings)
     opts->hookNtClose = (IsDlgButtonChecked(hWnd, IDC_NTCLOSE) == BST_CHECKED);
     opts->hookNtCreateThreadEx = (IsDlgButtonChecked(hWnd, IDC_NTCREATETHREADEX) == BST_CHECKED);
     opts->preventThreadCreation = (IsDlgButtonChecked(hWnd, IDC_PREVENTTHREADCREATION) == BST_CHECKED);
+    opts->wow64HeavensGateBypass = (IsDlgButtonChecked(hWnd, IDC_WOW64HEAVENSGATE) == BST_CHECKED);
     opts->malwareRunpeUnpacker = (IsDlgButtonChecked(hWnd, IDC_RUNPE) == BST_CHECKED);
     opts->removeDebugPrivileges = (IsDlgButtonChecked(hWnd, IDC_REMOVEDEBUGPRIV) == BST_CHECKED);
     opts->dllStealth = (IsDlgButtonChecked(hWnd, IDC_DLLSTEALTH) == BST_CHECKED);
@@ -456,6 +458,16 @@ HWND CreateTooltips(HWND hDlg)
             L" uses a lot of protection threads. This option can be useful for EXECryptor.\r\n"
             L"Enable with care and only if you need it!\r\n"
             L"You must know what you are doing here!"
+        },
+        {
+            IDC_WOW64HEAVENSGATE,
+            L"Only affects 32-bit targets running under WOW64, and requires the\r\n"
+            L"NtQueryInformationProcess hook. ProcessWow64Information reports the process\r\n"
+            L"as native 32-bit, so VMProtect uses sysenter instead of Heaven's Gate, and\r\n"
+            L"ScyllaHide emulates those system calls through its hooks.\r\n"
+            L"IsWow64Process will return FALSE in the target. The system call numbers are\r\n"
+            L"read at runtime from the 64-bit ntdll.dll in \\KnownDlls.\r\n"
+            L"Enable with care and only if you need it!"
         },
         {
             IDC_RUNPE,

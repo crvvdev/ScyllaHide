@@ -2,6 +2,7 @@ Version 1.x
 - All Plugins: Patch PEB64 under Wow64.
 - All Plugins: Patch Flags in RTL_USER_PROCESS_PARAMETERS.
 - Application for testing ScyllaHide features.
+- All Plugins: Profile option for the VMProtect Heaven's Gate bypass (x86 only, off by default).
 
 Version 1.3
 - IDA Plugin: Removed attaching support due to IDA SDK bugs

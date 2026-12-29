@@ -21,6 +21,9 @@ void FilterHwndList(HWND * phwndFirst, PUINT pcHwndNeeded);
 
 SAVE_DEBUG_REGISTERS ArrayDebugRegister[100] = { 0 }; //Max 100 threads
 
+HANDLE hNtdllFile = INVALID_HANDLE_VALUE;
+HANDLE hNtdllSection = INVALID_HANDLE_VALUE;
+
 // https://forum.tuts4you.com/topic/40011-debugme-vmprotect-312-build-886-anti-debug-method-improved/#comment-192824
 // https://github.com/x64dbg/ScyllaHide/issues/47
 // https://github.com/mrexodia/TitanHide/issues/27
@@ -236,7 +239,11 @@ NTSTATUS NTAPI HookedNtQueryInformationProcess(HANDLE ProcessHandle, PROCESSINFO
         ProcessInformationClass == ProcessBasicInformation ||
         ProcessInformationClass == ProcessBreakOnTermination ||
         ProcessInformationClass == ProcessHandleTracing ||
-        ProcessInformationClass == ProcessIoCounters) &&
+        ProcessInformationClass == ProcessIoCounters
+#ifndef _WIN64 // Only wow64process, and only if the Heaven's Gate bypass is enabled in the profile
+        || (ProcessInformationClass == ProcessWow64Information && HookDllData.EnableWow64HeavensGateBypass == TRUE)
+#endif
+        ) &&
         (ProcessHandle == NtCurrentProcess || HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess) == GetProcessIdByProcessHandle(ProcessHandle)))
     {
         Status = HookDllData.dNtQueryInformationProcess(ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength, ReturnLength);
@@ -290,6 +297,22 @@ NTSTATUS NTAPI HookedNtQueryInformationProcess(HANDLE ProcessHandle, PROCESSINFO
 
                 RESTORE_RETURNLENGTH();
             }
+#ifndef _WIN64 // Only wow64process
+            else if (ProcessInformationClass == ProcessWow64Information)
+            {
+                BACKUP_RETURNLENGTH();
+                static bool vectorinstall = false;
+                if (vectorinstall == false)
+                {
+                    AddVectoredExceptionHandler(1, &VMPSysenterHandler);
+                    vectorinstall = true;
+                }
+
+                *((ULONG_PTR*)ProcessInformation) = 0;
+
+                RESTORE_RETURNLENGTH();
+            }
+#endif
         }
 
         return Status;
@@ -620,6 +643,16 @@ void NAKED NTAPI HookedNativeCallInternal()
 
 NTSTATUS NTAPI HookedNtClose(HANDLE Handle)
 {
+    if (hNtdllFile != INVALID_HANDLE_VALUE && Handle == hNtdllFile )  // in HookedNtCreateSection
+    {
+        hNtdllFile = INVALID_HANDLE_VALUE;  // reset here too
+    }
+
+    if (hNtdllSection != INVALID_HANDLE_VALUE && Handle == hNtdllSection)
+    {
+        hNtdllSection = INVALID_HANDLE_VALUE;
+    }
+
     OBJECT_HANDLE_FLAG_INFORMATION flags;
     NTSTATUS Status;
     if (HookDllData.dNtQueryObject != nullptr)
@@ -959,6 +992,16 @@ HWND NTAPI HookedNtUserGetForegroundWindow()
 	return Hwnd;
 }
 
+HWND WINAPI HookedGetForegroundWindow()
+{
+	HWND Hwnd = HookDllData.dGetForegroundWindow();
+	if (Hwnd != nullptr && IsWindowBad(Hwnd))
+	{
+		Hwnd = (HWND)HookDllData.NtUserGetThreadState(THREADSTATE_ACTIVEWINDOW);
+	}
+	return Hwnd;
+}
+
 //WIN XP: CreateThread -> CreateRemoteThread -> NtCreateThread
 NTSTATUS NTAPI HookedNtCreateThread(PHANDLE ThreadHandle,ACCESS_MASK DesiredAccess,POBJECT_ATTRIBUTES ObjectAttributes,HANDLE ProcessHandle,PCLIENT_ID ClientId,PCONTEXT ThreadContext,PINITIAL_TEB InitialTeb,BOOLEAN CreateSuspended)
 {
@@ -1146,8 +1189,7 @@ NTSTATUS NTAPI HookedNtResumeThread(HANDLE ThreadHandle, PULONG PreviousSuspendC
 	}
 }
 
-HANDLE hNtdllFile = INVALID_HANDLE_VALUE;
-HANDLE hNtdllSection = INVALID_HANDLE_VALUE;
+
 
 NTSTATUS NTAPI HookedNtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes, PIO_STATUS_BLOCK IoStatusBlock, ULONG ShareAccess, ULONG OpenOptions)
 {

@@ -708,3 +708,201 @@ bool WriteMemoryToFile(const WCHAR * filename, LPCVOID buffer, DWORD bufferSize,
 
 	return NT_SUCCESS(status);
 }
+
+#ifndef _WIN64 // Windows 7-8.1 do not support x86/WOW64 instrumentation callbacks
+
+#define SYSENTER_MAX_ARGUMENTS      20
+#define SYSCALL_TABLE_SIZE          0x1000 // The index of a system call takes the low 12 bits of its number
+
+// For each x64 system call number, the stub of the same system call in the 32 bit ntdll
+static PVOID SyscallStubTable[SYSCALL_TABLE_SIZE] = { 0 };
+static bool SyscallStubTableBuilt = false;
+
+// Maps a clean copy of the 64 bit ntdll.dll from \KnownDlls (the 32 bit one lives in \KnownDlls32), reads the
+// system call number of every NtXxx export and stores the address of the 32 bit ntdll stub with the same name
+// under that number. ScyllaHide hooks x86 system calls at the common transition point and not in the stubs,
+// so calling such a stub still passes through the hooks.
+static void BuildSyscallStubTable()
+{
+    UNICODE_STRING usNtdll;
+    RtlInitUnicodeString(&usNtdll, L"ntdll.dll");
+    PVOID Ntdll32;
+    if (!NT_SUCCESS(LdrGetDllHandle(NULL, NULL, &usNtdll, &Ntdll32)))
+        return;
+
+    UNICODE_STRING usKnownDll;
+    RtlInitUnicodeString(&usKnownDll, L"\\KnownDlls\\ntdll.dll");
+    OBJECT_ATTRIBUTES ObjectAttributes;
+    InitializeObjectAttributes(&ObjectAttributes, &usKnownDll, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    HANDLE SectionHandle;
+    if (!NT_SUCCESS(NtOpenSection(&SectionHandle, SECTION_MAP_READ | SECTION_QUERY, &ObjectAttributes)))
+        return;
+
+    // This is an image section, so RVAs can be used as offsets into the view. Mapping a 64 bit image into
+    // this process succeeds with an informational status.
+    PVOID View = nullptr;
+    SIZE_T ViewSize = 0;
+    NTSTATUS Status = NtMapViewOfSection(SectionHandle, NtCurrentProcess, &View, 0, 0, nullptr, &ViewSize, ViewUnmap, 0, PAGE_READONLY);
+    NtClose(SectionHandle);
+    if (!NT_SUCCESS(Status) || View == nullptr)
+        return;
+
+    const PUCHAR Base = (PUCHAR)View;
+    const PIMAGE_DOS_HEADER DosHeader = (PIMAGE_DOS_HEADER)Base;
+    if (ViewSize > sizeof(IMAGE_DOS_HEADER) + sizeof(IMAGE_NT_HEADERS64) && DosHeader->e_magic == IMAGE_DOS_SIGNATURE &&
+        DosHeader->e_lfanew > 0 && (ULONG)DosHeader->e_lfanew < ViewSize - sizeof(IMAGE_NT_HEADERS64))
+    {
+        const PIMAGE_NT_HEADERS64 NtHeaders = (PIMAGE_NT_HEADERS64)(Base + DosHeader->e_lfanew);
+        const ULONG ExportRva = NtHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+        const ULONG ExportSize = NtHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
+
+        // Anything but a x64 image means this is not the ntdll.dll that Heaven's Gate calls into
+        if (NtHeaders->Signature == IMAGE_NT_SIGNATURE && NtHeaders->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 &&
+            NtHeaders->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+            ExportRva != 0 && ExportSize >= sizeof(IMAGE_EXPORT_DIRECTORY) && ExportRva < ViewSize && ExportSize <= ViewSize - ExportRva)
+        {
+            const PIMAGE_EXPORT_DIRECTORY Exports = (PIMAGE_EXPORT_DIRECTORY)(Base + ExportRva);
+            const ULONG NameCount = Exports->NumberOfNames;
+            const ULONG FunctionCount = Exports->NumberOfFunctions;
+
+            if (NameCount <= 0x10000 && FunctionCount <= 0x10000 &&
+                Exports->AddressOfNames < ViewSize && NameCount * sizeof(ULONG) <= ViewSize - Exports->AddressOfNames &&
+                Exports->AddressOfNameOrdinals < ViewSize && NameCount * sizeof(USHORT) <= ViewSize - Exports->AddressOfNameOrdinals &&
+                Exports->AddressOfFunctions < ViewSize && FunctionCount * sizeof(ULONG) <= ViewSize - Exports->AddressOfFunctions)
+            {
+                const PULONG Names = (PULONG)(Base + Exports->AddressOfNames);
+                const PUSHORT Ordinals = (PUSHORT)(Base + Exports->AddressOfNameOrdinals);
+                const PULONG Functions = (PULONG)(Base + Exports->AddressOfFunctions);
+
+                for (ULONG i = 0; i < NameCount; i++)
+                {
+                    if (Names[i] >= ViewSize - 3 || Ordinals[i] >= FunctionCount)
+                        continue;
+
+                    // Only NtXxx: this skips the ZwXxx aliases and other exports such as NtdllDefWindowProc_A
+                    const PSTR Name = (PSTR)(Base + Names[i]);
+                    if (Name[0] != 'N' || Name[1] != 't' || Name[2] < 'A' || Name[2] > 'Z')
+                        continue;
+
+                    const ULONG StubRva = Functions[Ordinals[i]];
+                    if (StubRva >= ViewSize - 8)
+                        continue;
+
+                    const PUCHAR Stub64 = Base + StubRva;
+                    if (*(PULONG)Stub64 != 0xB8D18B4C) // mov r10, rcx; mov eax, callNr
+                        continue;
+
+                    const ULONG SyscallNumber = *(PULONG)(Stub64 + 4);
+                    ANSI_STRING ProcedureName;
+                    PVOID Stub32 = nullptr;
+                    RtlInitAnsiString(&ProcedureName, Name);
+                    if (SyscallNumber < SYSCALL_TABLE_SIZE && NT_SUCCESS(LdrGetProcedureAddress(Ntdll32, &ProcedureName, 0, &Stub32)))
+                        SyscallStubTable[SyscallNumber] = Stub32;
+                }
+            }
+        }
+    }
+
+    NtUnmapViewOfSection(NtCurrentProcess, View);
+}
+
+// Returns the 32 bit ntdll stub of the system call that has the given x64 system call number
+static PVOID FindNtdllStubBySyscallNumber(ULONG SyscallNumber)
+{
+    if (!SyscallStubTableBuilt)
+    {
+        // Set the flag last: a second thread arriving meanwhile then builds the same table again, which is harmless
+        BuildSyscallStubTable();
+        SyscallStubTableBuilt = true;
+    }
+
+    return SyscallNumber < SYSCALL_TABLE_SIZE ? SyscallStubTable[SyscallNumber] : nullptr;
+}
+
+// Calls a system call stub without knowing its signature. The stubs are stdcall and pop their own arguments,
+// so more arguments than needed are copied and the stack pointer is restored afterwards.
+static DECLSPEC_NOINLINE NTSTATUS CallNtdllStub(PVOID Stub, const ULONG* Arguments, ULONG ArgumentCount)
+{
+    NTSTATUS Status;
+    __asm
+    {
+        mov ecx, ArgumentCount
+        mov esi, Arguments
+        mov edx, Stub
+        mov ebx, esp
+        lea eax, [ecx * 4]
+        sub esp, eax
+        mov edi, esp
+        cld
+        rep movsd
+        call edx
+        mov esp, ebx
+        mov Status, eax
+    }
+    return Status;
+}
+
+LONG CALLBACK VMPSysenterHandler(EXCEPTION_POINTERS* info)
+{
+    int ExceptionCode = info->ExceptionRecord->ExceptionCode;
+    ULONG_PTR ExceptionInfo0 = info->ExceptionRecord->ExceptionInformation[0];
+    ULONG_PTR ExceptionInfo1 = info->ExceptionRecord->ExceptionInformation[1];
+    ULONG_PTR ExceptionAddr = (ULONG_PTR)info->ExceptionRecord->ExceptionAddress;
+
+    if (ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+    {
+        if (ExceptionInfo0 == 0) // Read
+            if (ExceptionInfo1 == -1) // InAccessible Address
+                if (!IsBadReadPtr((void*)ExceptionAddr, 2))
+                    if (*reinterpret_cast<USHORT*>(ExceptionAddr) == 0x340F) // sysenter
+                    {
+                        // The protector was told this is not a WOW64 process, so it issues system calls the native x86 way.
+                        // The system call number in eax is taken to be the x64 number of the host, as with Heaven's Gate.
+                        // The numbers are read from the 64 bit ntdll.dll in \KnownDlls, so no per-version table is needed.
+                        PVOID Stub = FindNtdllStubBySyscallNumber(info->ContextRecord->Eax);
+                        if (Stub == nullptr)
+                            return EXCEPTION_CONTINUE_SEARCH;
+
+                        // Same stack layout as in a native x86 stub: two return addresses, then the arguments
+                        const ULONG* Arguments = reinterpret_cast<const ULONG*>(info->ContextRecord->Esp + 8);
+                        ULONG ArgumentCount = SYSENTER_MAX_ARGUMENTS;
+                        const ULONG_PTR StackBase = (ULONG_PTR)NtCurrentTeb()->NtTib.StackBase;
+                        const ULONG_PTR StackLimit = (ULONG_PTR)NtCurrentTeb()->NtTib.StackLimit;
+                        if ((ULONG_PTR)Arguments >= StackLimit && (ULONG_PTR)Arguments < StackBase)
+                        {
+                            const ULONG Available = (ULONG)((StackBase - (ULONG_PTR)Arguments) / sizeof(ULONG));
+                            if (Available < ArgumentCount)
+                                ArgumentCount = Available;
+                        }
+                        else if (IsBadReadPtr(Arguments, SYSENTER_MAX_ARGUMENTS * sizeof(ULONG)))
+                        {
+                            return EXCEPTION_CONTINUE_SEARCH;
+                        }
+
+                        static PVOID NtSetInformationProcessStub = nullptr;
+                        if (NtSetInformationProcessStub == nullptr)
+                        {
+                            UNICODE_STRING usNtdll;
+                            RtlInitUnicodeString(&usNtdll, L"ntdll.dll");
+                            ANSI_STRING ProcedureName;
+                            RtlInitAnsiString(&ProcedureName, (PSTR)"NtSetInformationProcess");
+                            PVOID Ntdll;
+                            if (NT_SUCCESS(LdrGetDllHandle(NULL, NULL, &usNtdll, &Ntdll)))
+                                LdrGetProcedureAddress(Ntdll, &ProcedureName, 0, &NtSetInformationProcessStub);
+                        }
+
+                        // Do not let the protector remove the instrumentation callback
+                        if (Stub == NtSetInformationProcessStub && ArgumentCount >= 2 && Arguments[1] == ProcessInstrumentationCallback)
+                            info->ContextRecord->Eax = STATUS_SUCCESS;
+                        else
+                            info->ContextRecord->Eax = CallNtdllStub(Stub, Arguments, ArgumentCount);
+
+                        info->ContextRecord->Eip += 2;
+
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+    }
+
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif

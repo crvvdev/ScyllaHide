@@ -54,6 +54,7 @@ bool SendEventToServer(unsigned long notif_code, unsigned long ProcessId)
     idaExchange.EnableNtCloseHook = g_settings.opts().hookNtClose;
     idaExchange.EnableNtCreateThreadExHook = g_settings.opts().hookNtCreateThreadEx;
     idaExchange.EnablePreventThreadCreation = g_settings.opts().preventThreadCreation;
+    idaExchange.EnableWow64HeavensGateBypass = g_settings.opts().wow64HeavensGateBypass;
 
     idaExchange.EnableNtGetContextThreadHook = g_settings.opts().hookNtGetContextThread;
     idaExchange.EnableNtSetContextThreadHook = g_settings.opts().hookNtSetContextThread;

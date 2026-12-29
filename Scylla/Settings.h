@@ -45,6 +45,7 @@ namespace scl
             BOOL fixPebStartupInfo;
             BOOL fixPebOsBuildNumber;
             BOOL preventThreadCreation;
+            BOOL wow64HeavensGateBypass;
             BOOL protectProcessId;
             BOOL removeDebugPrivileges;
             BOOL killAntiAttach;
