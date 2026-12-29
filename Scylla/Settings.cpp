@@ -96,6 +96,7 @@ void scl::Settings::LoadProfile(const wchar_t *file, const wchar_t *name, Profil
     profile->fixPebOsBuildNumber = IniLoadNum(file, name, L"PebOsBuildNumber", 1);
 
     profile->preventThreadCreation = IniLoadNum(file, name, L"PreventThreadCreation", 0);
+    profile->wow64HeavensGateBypass = IniLoadNum(file, name, L"Wow64HeavensGateBypass", 0);
     profile->protectProcessId = IniLoadNum(file, name, L"ProtectProcessId", 1);
     profile->removeDebugPrivileges = IniLoadNum(file, name, L"RemoveDebugPrivileges", 1);
     profile->killAntiAttach = IniLoadNum(file, name, L"KillAntiAttach", 1);
@@ -172,6 +173,7 @@ bool scl::Settings::SaveProfile(const wchar_t *file, const wchar_t *name, const 
     success &= IniSaveNum(file, name, L"PebStartupInfo", profile->fixPebStartupInfo);
     success &= IniSaveNum(file, name, L"PebOsBuildNumber", profile->fixPebOsBuildNumber);
     success &= IniSaveNum(file, name, L"PreventThreadCreation", profile->preventThreadCreation);
+    success &= IniSaveNum(file, name, L"Wow64HeavensGateBypass", profile->wow64HeavensGateBypass);
     success &= IniSaveNum(file, name, L"ProtectProcessId", profile->protectProcessId);
     success &= IniSaveNum(file, name, L"RemoveDebugPrivileges", profile->removeDebugPrivileges);
     success &= IniSaveNum(file, name, L"KillAntiAttach", profile->killAntiAttach);

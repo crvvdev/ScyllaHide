@@ -643,6 +643,7 @@ void FillHookDllData(HANDLE hProcess, HOOK_DLL_DATA *hdd)
     hdd->EnableNtCloseHook = g_settings.opts().hookNtClose;
     hdd->EnableNtCreateThreadExHook = g_settings.opts().hookNtCreateThreadEx;
     hdd->EnablePreventThreadCreation = g_settings.opts().preventThreadCreation;
+    hdd->EnableWow64HeavensGateBypass = g_settings.opts().wow64HeavensGateBypass;
     hdd->EnableNtUserBlockInputHook = g_settings.opts().hookNtUserBlockInput;
     hdd->EnableNtUserFindWindowExHook = g_settings.opts().hookNtUserFindWindowEx;
     hdd->EnableNtUserBuildHwndListHook = g_settings.opts().hookNtUserBuildHwndList;

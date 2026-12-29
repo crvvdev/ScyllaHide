@@ -164,6 +164,7 @@ void MapSettings()
     g_settings.opts().hookNtUserQueryWindow = idaExchange.EnableNtUserQueryWindowHook;
     g_settings.opts().hookNtYieldExecution = idaExchange.EnableNtYieldExecutionHook;
     g_settings.opts().preventThreadCreation = idaExchange.EnablePreventThreadCreation;
+    g_settings.opts().wow64HeavensGateBypass = idaExchange.EnableWow64HeavensGateBypass;
     g_settings.opts().hookOutputDebugStringA = idaExchange.EnableOutputDebugStringHook;
     g_settings.opts().hookNtSetInformationProcess = idaExchange.EnableNtSetInformationProcessHook;
 

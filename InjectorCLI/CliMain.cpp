@@ -315,6 +315,7 @@ void ReadSettings()
     g_hdd.EnablePebStartupInfo = g_settings.opts().fixPebStartupInfo;
     g_hdd.EnablePebOsBuildNumber = g_settings.opts().fixPebOsBuildNumber;
     g_hdd.EnablePreventThreadCreation = g_settings.opts().preventThreadCreation;
+    g_hdd.EnableWow64HeavensGateBypass = g_settings.opts().wow64HeavensGateBypass;
     g_hdd.EnableProtectProcessId = g_settings.opts().protectProcessId;
 }
 

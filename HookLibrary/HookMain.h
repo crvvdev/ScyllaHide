@@ -46,6 +46,9 @@ typedef struct _HOOK_DLL_DATA {
     BOOLEAN EnableNtYieldExecutionHook;
     BOOLEAN EnableNtCloseHook;
 
+    //x86 only: report the process as non-WOW64 and emulate the resulting direct sysenter calls (VMProtect Heaven's Gate)
+    BOOLEAN EnableWow64HeavensGateBypass;
+
     BOOLEAN EnablePreventThreadCreation;
     BOOLEAN EnableNtCreateThreadExHook;
 

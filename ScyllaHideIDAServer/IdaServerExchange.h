@@ -110,6 +110,7 @@ typedef struct _IDA_SERVER_EXCHANGE
 	unsigned char EnableMalwareRunPeUnpacker;
 
 	unsigned char EnablePreventThreadCreation;
+	unsigned char EnableWow64HeavensGateBypass;
 	unsigned char EnableNtCreateThreadExHook;
 
 	//Protect and Hide Hardware Breakpoints

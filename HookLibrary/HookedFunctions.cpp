@@ -233,22 +233,17 @@ NTSTATUS NTAPI HookedNtQueryInformationProcess(HANDLE ProcessHandle, PROCESSINFO
 
         return STATUS_PORT_NOT_SET;
     }
-#ifndef _WIN64 // Only wow64process
+
     if ((ProcessInformationClass == ProcessDebugFlags ||
         ProcessInformationClass == ProcessDebugPort ||
         ProcessInformationClass == ProcessBasicInformation ||
         ProcessInformationClass == ProcessBreakOnTermination ||
         ProcessInformationClass == ProcessHandleTracing ||
-        ProcessInformationClass == ProcessIoCounters ||
-        ProcessInformationClass == ProcessWow64Information) &&
-#else
-    if ((ProcessInformationClass == ProcessDebugFlags ||
-        ProcessInformationClass == ProcessDebugPort ||
-        ProcessInformationClass == ProcessBasicInformation ||
-        ProcessInformationClass == ProcessBreakOnTermination ||
-        ProcessInformationClass == ProcessHandleTracing ||
-        ProcessInformationClass == ProcessIoCounters) &&
+        ProcessInformationClass == ProcessIoCounters
+#ifndef _WIN64 // Only wow64process, and only if the Heaven's Gate bypass is enabled in the profile
+        || (ProcessInformationClass == ProcessWow64Information && HookDllData.EnableWow64HeavensGateBypass == TRUE)
 #endif
+        ) &&
         (ProcessHandle == NtCurrentProcess || HandleToULong(NtCurrentTeb()->ClientId.UniqueProcess) == GetProcessIdByProcessHandle(ProcessHandle)))
     {
         Status = HookDllData.dNtQueryInformationProcess(ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength, ReturnLength);
