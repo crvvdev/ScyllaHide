@@ -42,33 +42,39 @@ for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -nologo -latest -requires Micros
 	set MSBUILD=%%i
 )
 set XPTOOLCHAIN_INSTALLED=
-for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -nologo -version [16.0^,17^) -requires Microsoft.VisualStudio.Component.VC.14.27.x86.x64`) do (
+for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -nologo -products * -version [16.0^,17^) -requires Microsoft.VisualStudio.Component.VC.14.27.x86.x64`) do (
 	set XPTOOLCHAIN_INSTALLED=%%i
 )
 set VS2019INSTALLDIR=
-for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -nologo -version [16.0^,17^) -property installationPath`) do (
+for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -nologo -products * -version [16.0^,17^) -property installationPath`) do (
 	set VS2019INSTALLDIR=%%i
 )
 set VS2019SETUP=
-for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -nologo -version [16.0^,17^) -property properties_setupEngineFilePath`) do (
+for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -nologo -products * -version [16.0^,17^) -property properties_setupEngineFilePath`) do (
 	set VS2019SETUP=%%i
+)
+@rem The XP toolchain only exists for VS2019, so build with its MSBuild rather than that of a newer VS that may be installed too.
+if "%USE_XP_TOOLCHAIN%"=="TRUE" (
+	for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -nologo -products * -version [16.0^,17^) -requires Microsoft.Component.MSBuild -find MSBuild\**\Bin\MSBuild.exe`) do (
+		set MSBUILD=%%i
+	)
 )
 del vswhere.exe 1>nul 2>&1
 
 if "%MSBUILD%"=="" (
 	echo Failed to find MSBuild installation directory.
-	exit /b
+	exit /b 1
 )
 @rem Alternatively if github continues to fuck this up, we can curl the latest VS2019 setup from the hardcoded URL https://aka.ms/vs/16/release/vs_enterprise.exe
 if "%USE_XP_TOOLCHAIN%"=="TRUE" (
 	if "%VS2019INSTALLDIR%"=="" (
 		echo XP toolchain build was requested, but VS2019 install dir could not be found. Set USE_XP_TOOLCHAIN to something other than TRUE if you don't actually need it.
-		exit /b
+		exit /b 1
 	)
 	if "%XPTOOLCHAIN_INSTALLED%"=="" (
 		if "%VS2019SETUP%"=="" (
 			echo XP toolchain build was requested, but VS2019 setup.exe could not be found. Set USE_XP_TOOLCHAIN to something other than TRUE if you don't actually need it.
-			exit /b
+			exit /b 1
 		)
 		echo Sorry buddy, but you need some more VS stuff. Installing it for you now, don't worry. We're gonna take care of this for ya...
 		@rem Despite '--quiet', this command is not actually quiet. AT ALL. Redirect stdout spam

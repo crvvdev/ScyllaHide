@@ -7,18 +7,31 @@ jobs:
     # Skip building pull requests from the same repository
     if: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) }}
     runs-on: windows-2022
+    permissions:
+      contents: write # the Release step creates a GitHub release for tags
     steps:
     - name: Checkout
       uses: actions/checkout@v3
       with:
         fetch-depth: 0
 
-    - name: Setup VS environment
-      uses: ilammy/msvc-dev-cmd@cec98b9d092141f74527d0afa6feb2af698cfe89 # v1.12.0
-      with:
-        #vsversion: 2019 # blows up on github. lol...
-        # toolset should be 14.27, but it's not installed on Github. release.bat will help out here instead so we will eventually get a 14.27 env
-        toolset: 14.29
+    # Release builds still support Windows XP, which needs the VS2019 14.27 toolchain. VS2022 (the only VS on this
+    # runner) cannot install it, so add the VS2019 Build Tools next to it. release.bat finds and uses them.
+    - name: Install VS2019 Build Tools with the 14.27 toolchain
+      shell: pwsh
+      run: |
+        Invoke-WebRequest -Uri https://aka.ms/vs/16/release/vs_buildtools.exe -OutFile vs_buildtools.exe
+        $arguments = @(
+          '--quiet', '--wait', '--norestart', '--nocache',
+          '--add', 'Microsoft.VisualStudio.Workload.VCTools', '--includeRecommended',
+          '--add', 'Microsoft.VisualStudio.Component.VC.14.27.x86.x64'
+        )
+        $process = Start-Process -FilePath .\vs_buildtools.exe -ArgumentList $arguments -Wait -PassThru
+        Remove-Item vs_buildtools.exe
+        if ($process.ExitCode -ne 0 -and $process.ExitCode -ne 3010) {
+          Write-Error "VS2019 Build Tools installation failed with exit code $($process.ExitCode)"
+          exit 1
+        }
 
     - name: Build
       run: |
@@ -30,7 +43,7 @@ jobs:
       with:
         format: YYYY-MM-DD_HH-MM
     
-    - uses: actions/upload-artifact@v3
+    - uses: actions/upload-artifact@v4
       with:
         name: ${{ github.event.repository.name }}_${{ steps.current-time.outputs.formattedTime }}
         path: Release/
