@@ -710,6 +710,92 @@ bool WriteMemoryToFile(const WCHAR * filename, LPCVOID buffer, DWORD bufferSize,
 }
 
 #ifndef _WIN64 // Windows 7-8.1 do not support x86/WOW64 instrumentation callbacks
+
+// Windows 10 2004 through 22H2 share one kernel, and with it one native x86 system call table
+#define NT_BUILD_WIN10_2004         19041
+#define NT_BUILD_WIN10_22H2         19045
+#define NT_BUILD_WIN11_21H2         22000
+
+#define SYSENTER_MAX_ARGUMENTS      20
+#define SYSCALL_STUB_CACHE_SIZE     0x400
+
+// Finds the ntdll system call stub ('mov eax, <number>; ...') that uses the given system call number.
+// On x86 ScyllaHide hooks system calls at the common transition point and not in the stubs themselves,
+// so the stubs of the loaded ntdll still hold the system call numbers of the running Windows version.
+static PVOID FindNtdllStubBySyscallNumber(ULONG SyscallNumber)
+{
+    static PVOID StubCache[SYSCALL_STUB_CACHE_SIZE] = { 0 };
+    static PVOID Ntdll = nullptr;
+
+    if (SyscallNumber < SYSCALL_STUB_CACHE_SIZE && StubCache[SyscallNumber] != nullptr)
+        return StubCache[SyscallNumber];
+
+    if (Ntdll == nullptr)
+    {
+        UNICODE_STRING usNtdll;
+        RtlInitUnicodeString(&usNtdll, L"ntdll.dll");
+        if (!NT_SUCCESS(LdrGetDllHandle(NULL, NULL, &usNtdll, &Ntdll)))
+        {
+            Ntdll = nullptr;
+            return nullptr;
+        }
+    }
+
+    PUCHAR Base = (PUCHAR)Ntdll;
+    PIMAGE_NT_HEADERS NtHeaders = (PIMAGE_NT_HEADERS)(Base + ((PIMAGE_DOS_HEADER)Base)->e_lfanew);
+    ULONG ExportRva = NtHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    if (ExportRva == 0)
+        return nullptr;
+
+    PIMAGE_EXPORT_DIRECTORY Exports = (PIMAGE_EXPORT_DIRECTORY)(Base + ExportRva);
+    PULONG Names = (PULONG)(Base + Exports->AddressOfNames);
+    PUSHORT Ordinals = (PUSHORT)(Base + Exports->AddressOfNameOrdinals);
+    PULONG Functions = (PULONG)(Base + Exports->AddressOfFunctions);
+
+    for (ULONG i = 0; i < Exports->NumberOfNames; i++)
+    {
+        // Only NtXxx: this skips the ZwXxx aliases and other exports such as NtdllDefWindowProc_A
+        const char* Name = (const char*)(Base + Names[i]);
+        if (Name[0] != 'N' || Name[1] != 't' || Name[2] < 'A' || Name[2] > 'Z')
+            continue;
+        if (Ordinals[i] >= Exports->NumberOfFunctions)
+            continue;
+
+        PUCHAR Stub = Base + Functions[Ordinals[i]];
+        if (Stub[0] != 0xB8 || *(PULONG)(Stub + 1) != SyscallNumber) // mov eax, callNr
+            continue;
+
+        if (SyscallNumber < SYSCALL_STUB_CACHE_SIZE)
+            StubCache[SyscallNumber] = Stub;
+        return Stub;
+    }
+
+    return nullptr;
+}
+
+// Calls a system call stub without knowing its signature. The stubs are stdcall and pop their own arguments,
+// so more arguments than needed are copied and the stack pointer is restored afterwards.
+static DECLSPEC_NOINLINE NTSTATUS CallNtdllStub(PVOID Stub, const ULONG* Arguments, ULONG ArgumentCount)
+{
+    NTSTATUS Status;
+    __asm
+    {
+        mov ecx, ArgumentCount
+        mov esi, Arguments
+        mov edx, Stub
+        mov ebx, esp
+        lea eax, [ecx * 4]
+        sub esp, eax
+        mov edi, esp
+        cld
+        rep movsd
+        call edx
+        mov esp, ebx
+        mov Status, eax
+    }
+    return Status;
+}
+
 LONG CALLBACK VMPSysenterHandler(EXCEPTION_POINTERS* info)
 {
     int ExceptionCode = info->ExceptionRecord->ExceptionCode;
@@ -724,6 +810,63 @@ LONG CALLBACK VMPSysenterHandler(EXCEPTION_POINTERS* info)
                 if (!IsBadReadPtr((void*)ExceptionAddr, 2))
                     if (*reinterpret_cast<USHORT*>(ExceptionAddr) == 0x340F) // sysenter
                     {
+                        // The protector was told this is not a WOW64 process, so it issues system calls the native x86 way.
+                        // Which numbers it uses depends on the Windows version:
+                        // - Windows 10 2004-22H2: it knows these builds and uses the native x86 numbers from its own table.
+                        //   A 64 bit Windows has no copy of that table, so the numbers below are hardcoded.
+                        // - Windows 11 and later: there is no native x86 Windows and thus no such table. The numbers can
+                        //   only come from the 32 bit ntdll, so they are resolved from its stubs at runtime.
+                        // - Anything older is not supported: the native x86 numbers of those builds are not known here.
+                        const ULONG NtBuildNumber = SharedUserData->NtBuildNumber & 0xFFFF; // Not affected by the PEB OsBuildNumber patch
+
+                        if (NtBuildNumber >= NT_BUILD_WIN11_21H2)
+                        {
+                            PVOID Stub = FindNtdllStubBySyscallNumber(info->ContextRecord->Eax);
+                            if (Stub == nullptr)
+                                return EXCEPTION_CONTINUE_SEARCH;
+
+                            // Same stack layout as in a native x86 stub: two return addresses, then the arguments
+                            const ULONG* Arguments = reinterpret_cast<const ULONG*>(info->ContextRecord->Esp + 8);
+                            ULONG ArgumentCount = SYSENTER_MAX_ARGUMENTS;
+                            const ULONG_PTR StackBase = (ULONG_PTR)NtCurrentTeb()->NtTib.StackBase;
+                            const ULONG_PTR StackLimit = (ULONG_PTR)NtCurrentTeb()->NtTib.StackLimit;
+                            if ((ULONG_PTR)Arguments >= StackLimit && (ULONG_PTR)Arguments < StackBase)
+                            {
+                                const ULONG Available = (ULONG)((StackBase - (ULONG_PTR)Arguments) / sizeof(ULONG));
+                                if (Available < ArgumentCount)
+                                    ArgumentCount = Available;
+                            }
+                            else if (IsBadReadPtr(Arguments, SYSENTER_MAX_ARGUMENTS * sizeof(ULONG)))
+                            {
+                                return EXCEPTION_CONTINUE_SEARCH;
+                            }
+
+                            static PVOID NtSetInformationProcessStub = nullptr;
+                            if (NtSetInformationProcessStub == nullptr)
+                            {
+                                UNICODE_STRING usNtdll;
+                                RtlInitUnicodeString(&usNtdll, L"ntdll.dll");
+                                ANSI_STRING ProcedureName;
+                                RtlInitAnsiString(&ProcedureName, (PSTR)"NtSetInformationProcess");
+                                PVOID Ntdll;
+                                if (NT_SUCCESS(LdrGetDllHandle(NULL, NULL, &usNtdll, &Ntdll)))
+                                    LdrGetProcedureAddress(Ntdll, &ProcedureName, 0, &NtSetInformationProcessStub);
+                            }
+
+                            // Do not let the protector remove the instrumentation callback
+                            if (Stub == NtSetInformationProcessStub && ArgumentCount >= 2 && Arguments[1] == ProcessInstrumentationCallback)
+                                info->ContextRecord->Eax = STATUS_SUCCESS;
+                            else
+                                info->ContextRecord->Eax = CallNtdllStub(Stub, Arguments, ArgumentCount);
+
+                            info->ContextRecord->Eip += 2;
+
+                            return EXCEPTION_CONTINUE_EXECUTION;
+                        }
+
+                        if (NtBuildNumber < NT_BUILD_WIN10_2004 || NtBuildNumber > NT_BUILD_WIN10_22H2)
+                            return EXCEPTION_CONTINUE_SEARCH;
+
                         //x32bit syscall_number windows 10 22H2 19045.3324 ~
                         enum SYSCALLNAME : ULONG {
                             NTSETINFORMATIONPROCESS = 0x4F,
