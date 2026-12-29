@@ -466,7 +466,7 @@ HWND CreateTooltips(HWND hDlg)
             L"as native 32-bit, so VMProtect uses sysenter instead of Heaven's Gate, and\r\n"
             L"ScyllaHide emulates those system calls through its hooks.\r\n"
             L"IsWow64Process will return FALSE in the target. The system call numbers are\r\n"
-            L"read at runtime from the 64-bit ntdll.dll of the target.\r\n"
+            L"read at runtime from the 64-bit ntdll.dll in \\KnownDlls.\r\n"
             L"Enable with care and only if you need it!"
         },
         {
